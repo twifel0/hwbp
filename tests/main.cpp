@@ -193,11 +193,38 @@ static void test_slot_limits_and_validation() {
     CHECK(g5.slot() == 1);
 }
 
+static void test_rip_detour_and_new_thread_sync() {
+    auto bp = hwbp::hook_exec(
+        reinterpret_cast<void*>(&add_values),
+        [](PCONTEXT ctx, void*) {
+            ctx->Rip = reinterpret_cast<DWORD64>(&mul_values);
+        },
+        nullptr,
+        hwbp::scope::all_threads);
+
+    CHECK(bp.active());
+    CHECK(add_values(6, 7) == 42);
+
+    // threads created after install won't inherit dr0-dr7 until synced
+    std::atomic<int> before_sync{0};
+    std::atomic<int> after_sync{0};
+    std::thread late_worker([&]() {
+        before_sync.store(add_values(6, 7), std::memory_order_release);
+        hwbp::sync_thread();
+        after_sync.store(add_values(6, 7), std::memory_order_release);
+    });
+    late_worker.join();
+
+    CHECK(before_sync.load() == 13);
+    CHECK(after_sync.load() == 42);
+}
+
 int main() {
     test_exec_arg_mutation();
     test_write_and_access_watchpoints();
     test_multithread_propagation();
     test_slot_limits_and_validation();
+    test_rip_detour_and_new_thread_sync();
 
     hwbp::shutdown();
 

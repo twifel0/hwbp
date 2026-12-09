@@ -144,6 +144,10 @@ inline status apply_slot(uint32_t slot, bool enable, uintptr_t addr,
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) {
+        if (enable) {
+            apply_slot_to_thread(GetCurrentThread(), slot, false, 0,
+                                 trigger::execute, width::byte1);
+        }
         return status::snapshot_failed;
     }
 
@@ -208,12 +212,16 @@ inline LONG CALLBACK veh_handler(PEXCEPTION_POINTERS info) noexcept {
             auto cb = s.cb;
             auto ud = s.user_data;
             auto cond = s.cond;
+            uintptr_t orig_rip = ctx->Rip;
 
             if (cb) {
                 cb(ctx, ud);
             }
 
-            if (cond == trigger::execute) {
+            // dr6 status bits are sticky across exceptions
+            ctx->Dr6 &= ~(1ULL << i);
+
+            if (cond == trigger::execute && ctx->Rip == orig_rip) {
                 // RF suppresses the exec fault for the resumed instruction only
                 ctx->EFlags |= k_eflags_rf;
             }
