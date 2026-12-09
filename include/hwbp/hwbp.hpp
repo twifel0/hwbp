@@ -8,11 +8,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <utility>
 
 namespace hwbp {
 
@@ -29,6 +31,11 @@ enum class width : uint8_t {
     byte8 = 8,
 };
 
+enum class scope : uint8_t {
+    current_thread,
+    all_threads,
+};
+
 enum class status : uint8_t {
     ok = 0,
     invalid_address,
@@ -37,6 +44,7 @@ enum class status : uint8_t {
     no_free_slot,
     veh_failed,
     context_failed,
+    snapshot_failed,
 };
 
 using callback_fn = void (*)(PCONTEXT ctx, void* user_data);
@@ -89,6 +97,7 @@ struct slot_entry {
     uintptr_t address = 0;
     trigger cond = trigger::execute;
     width len = width::byte1;
+    scope sc = scope::all_threads;
     callback_fn cb = nullptr;
     void* user_data = nullptr;
 };
@@ -121,6 +130,53 @@ inline bool apply_slot_to_thread(HANDLE thread, uint32_t slot, bool enable,
     }
 
     return SetThreadContext(thread, &ctx) != FALSE;
+}
+
+inline status apply_slot(uint32_t slot, bool enable, uintptr_t addr,
+                         trigger cond, width w, scope sc) noexcept {
+    if (!apply_slot_to_thread(GetCurrentThread(), slot, enable, addr, cond, w)) {
+        return status::context_failed;
+    }
+
+    if (sc == scope::current_thread) {
+        return status::ok;
+    }
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return status::snapshot_failed;
+    }
+
+    DWORD self_pid = GetCurrentProcessId();
+    DWORD self_tid = GetCurrentThreadId();
+
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.dwSize < FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID)) {
+                continue;
+            }
+            if (te.th32OwnerProcessID != self_pid || te.th32ThreadID == self_tid) {
+                continue;
+            }
+
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                                   FALSE, te.th32ThreadID);
+            if (!th) {
+                continue;
+            }
+
+            if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                apply_slot_to_thread(th, slot, enable, addr, cond, w);
+                ResumeThread(th);
+            }
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+
+    CloseHandle(snap);
+    return status::ok;
 }
 
 inline LONG CALLBACK veh_handler(PEXCEPTION_POINTERS info) noexcept {
@@ -177,23 +233,101 @@ inline bool ensure_veh_locked(state& st) noexcept {
     return st.veh_handle != nullptr;
 }
 
+inline status remove_slot(uint32_t slot) noexcept {
+    if (slot >= k_max_slots) {
+        return status::invalid_address;
+    }
+
+    auto& st = state::instance();
+    std::lock_guard<std::mutex> lk(st.writer_mu);
+
+    auto& s = st.slots[slot];
+    if (!s.active.load(std::memory_order_relaxed)) {
+        return status::ok;
+    }
+
+    scope sc = s.sc;
+    s.active.store(false, std::memory_order_release);
+
+    status rc = apply_slot(slot, false, 0, trigger::execute, width::byte1, sc);
+
+    while (s.in_flight.load(std::memory_order_acquire) != 0) {
+        YieldProcessor();
+    }
+
+    s.address = 0;
+    s.cb = nullptr;
+    s.user_data = nullptr;
+    return rc;
+}
+
 } // namespace detail
 
-inline status install_current_thread(void* address, trigger cond, width w,
-                                     callback_fn cb, void* user_data,
-                                     uint32_t& out_slot) noexcept {
+class guard {
+public:
+    guard() noexcept = default;
+    explicit guard(status err) noexcept : status_(err) {}
+    guard(uint32_t slot, status st) noexcept : slot_(slot), status_(st), armed_(st == status::ok) {}
+
+    ~guard() { reset(); }
+
+    guard(const guard&) = delete;
+    guard& operator=(const guard&) = delete;
+
+    guard(guard&& other) noexcept
+        : slot_(other.slot_), status_(other.status_), armed_(other.armed_) {
+        other.armed_ = false;
+    }
+
+    guard& operator=(guard&& other) noexcept {
+        if (this != &other) {
+            reset();
+            slot_ = other.slot_;
+            status_ = other.status_;
+            armed_ = other.armed_;
+            other.armed_ = false;
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (armed_) {
+            detail::remove_slot(slot_);
+            armed_ = false;
+        }
+    }
+
+    uint32_t release() noexcept {
+        armed_ = false;
+        return slot_;
+    }
+
+    bool active() const noexcept { return armed_; }
+    explicit operator bool() const noexcept { return armed_; }
+    status error() const noexcept { return status_; }
+    uint32_t slot() const noexcept { return slot_; }
+
+private:
+    uint32_t slot_ = detail::k_max_slots;
+    status status_ = status::invalid_address;
+    bool armed_ = false;
+};
+
+inline guard install(void* address, trigger cond, width w,
+                     callback_fn cb, void* user_data = nullptr,
+                     scope sc = scope::all_threads) noexcept {
     if (!address || !cb) {
-        return status::invalid_address;
+        return guard(status::invalid_address);
     }
 
     if (cond == trigger::execute) {
         if (w != width::byte1) {
-            return status::invalid_width;
+            return guard(status::invalid_width);
         }
     } else {
         uintptr_t align = static_cast<uintptr_t>(w);
         if ((reinterpret_cast<uintptr_t>(address) & (align - 1)) != 0) {
-            return status::unaligned_address;
+            return guard(status::unaligned_address);
         }
     }
 
@@ -201,7 +335,7 @@ inline status install_current_thread(void* address, trigger cond, width w,
     std::lock_guard<std::mutex> lk(st.writer_mu);
 
     if (!detail::ensure_veh_locked(st)) {
-        return status::veh_failed;
+        return guard(status::veh_failed);
     }
 
     uint32_t free_idx = detail::k_max_slots;
@@ -212,52 +346,92 @@ inline status install_current_thread(void* address, trigger cond, width w,
         }
     }
     if (free_idx == detail::k_max_slots) {
-        return status::no_free_slot;
+        return guard(status::no_free_slot);
     }
 
     auto& s = st.slots[free_idx];
     s.address = reinterpret_cast<uintptr_t>(address);
     s.cond = cond;
     s.len = w;
+    s.sc = sc;
     s.cb = cb;
     s.user_data = user_data;
     s.active.store(true, std::memory_order_release);
 
-    if (!detail::apply_slot_to_thread(GetCurrentThread(), free_idx, true,
-                                      s.address, cond, w)) {
+    status rc = detail::apply_slot(free_idx, true, s.address, cond, w, sc);
+    if (rc != status::ok) {
         s.active.store(false, std::memory_order_release);
+        s.address = 0;
+        s.cb = nullptr;
+        s.user_data = nullptr;
+        return guard(rc);
+    }
+
+    return guard(free_idx, status::ok);
+}
+
+inline guard hook_exec(void* address, callback_fn cb, void* user_data = nullptr,
+                       scope sc = scope::all_threads) noexcept {
+    return install(address, trigger::execute, width::byte1, cb, user_data, sc);
+}
+
+inline guard watch_write(void* address, width w, callback_fn cb, void* user_data = nullptr,
+                         scope sc = scope::all_threads) noexcept {
+    return install(address, trigger::write, w, cb, user_data, sc);
+}
+
+inline guard watch_access(void* address, width w, callback_fn cb, void* user_data = nullptr,
+                          scope sc = scope::all_threads) noexcept {
+    return install(address, trigger::read_write, w, cb, user_data, sc);
+}
+
+inline status remove(uint32_t slot) noexcept {
+    return detail::remove_slot(slot);
+}
+
+inline status sync_thread(HANDLE thread = GetCurrentThread()) noexcept {
+    auto& st = detail::state::instance();
+    std::lock_guard<std::mutex> lk(st.writer_mu);
+
+    bool is_self = (thread == GetCurrentThread()) ||
+                   (GetThreadId(thread) == GetCurrentThreadId());
+
+    if (!is_self && SuspendThread(thread) == static_cast<DWORD>(-1)) {
         return status::context_failed;
     }
 
-    out_slot = free_idx;
-    return status::ok;
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    bool ok = GetThreadContext(thread, &ctx) != FALSE;
+    if (ok) {
+        for (uint32_t i = 0; i < detail::k_max_slots; ++i) {
+            const auto& s = st.slots[i];
+            if (s.active.load(std::memory_order_relaxed) && s.sc == scope::all_threads) {
+                detail::set_dr_reg(ctx, i, s.address);
+                detail::set_dr7_slot(ctx.Dr7, i, s.cond, s.len);
+            }
+        }
+        ok = SetThreadContext(thread, &ctx) != FALSE;
+    }
+
+    if (!is_self) {
+        ResumeThread(thread);
+    }
+
+    return ok ? status::ok : status::context_failed;
 }
 
-inline status remove_current_thread(uint32_t slot) noexcept {
-    if (slot >= detail::k_max_slots) {
-        return status::invalid_address;
+inline void shutdown() noexcept {
+    for (uint32_t i = 0; i < detail::k_max_slots; ++i) {
+        detail::remove_slot(i);
     }
 
     auto& st = detail::state::instance();
     std::lock_guard<std::mutex> lk(st.writer_mu);
-
-    auto& s = st.slots[slot];
-    if (!s.active.load(std::memory_order_relaxed)) {
-        return status::ok;
+    if (st.veh_handle) {
+        RemoveVectoredExceptionHandler(st.veh_handle);
+        st.veh_handle = nullptr;
     }
-
-    s.active.store(false, std::memory_order_release);
-    detail::apply_slot_to_thread(GetCurrentThread(), slot, false, 0,
-                                 trigger::execute, width::byte1);
-
-    while (s.in_flight.load(std::memory_order_acquire) != 0) {
-        YieldProcessor();
-    }
-
-    s.address = 0;
-    s.cb = nullptr;
-    s.user_data = nullptr;
-    return status::ok;
 }
 
 } // namespace hwbp
